@@ -6,6 +6,10 @@
 #and release:perform builds the tag and uploads it to the Central Portal, where
 #the deployment waits to be published by hand.
 #
+#With `tag`, only release:perform runs, for a tag that release:prepare already
+#pushed. Use it when the upload to the Central Portal failed after the tag was
+#created. Nothing is pushed in that mode.
+#
 #The commits are pushed with GITHUB_TOKEN, which does not trigger other workflows.
 #To deploy the snapshot of the next development version, the caller adds a job that
 #`needs` this one and calls maven-snapshot.yml with `ref: ${{ github.ref }}`.
@@ -29,7 +33,7 @@ on:
         required: true
         type: string
       dry-run:
-        description: Run release:prepare with -DdryRun=true (nothing is pushed or deployed)
+        description: Run with -DdryRun=true (nothing is pushed or deployed)
         required: false
         type: boolean
         default: false
@@ -40,6 +44,11 @@ on:
         default: ''
       development-version:
         description: Next development version (empty for the default, the next patch SNAPSHOT)
+        required: false
+        type: string
+        default: ''
+      tag:
+        description: Existing tag to build and upload with release:perform only (empty for a full release)
         required: false
         type: string
         default: ''
@@ -78,9 +87,17 @@ jobs:
         echo "::error::Releases must be run from a branch, not from $REF."
         exit 1
 
+    - name: Check the inputs
+      if: inputs.tag != '' && (inputs.release-version != '' || inputs.development-version != '')
+      run: |
+        echo "::error::release-version and development-version cannot be used with tag."
+        exit 1
+
+    # With `tag`, the tag is checked out so that release:perform uses the release
+    # configuration of the pom in that tag. Checkout fails if the tag does not exist.
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: ${{ github.ref }}
+        ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
         fetch-depth: 0
         persist-credentials: false
 
@@ -112,9 +129,12 @@ jobs:
     # the key from MAVEN_GPG_KEY and the passphrase from MAVEN_GPG_PASSPHRASE, so no
     # gpg keyring is needed. MAVEN_GPG_PASSPHRASE also activates the `gpg` profile.
     # -Darguments is passed to the builds that release:prepare and release:perform fork.
+    # maven-release-plugin 3.0.1 has no tag parameter for release:perform, so the
+    # `tag` mode writes the release.properties that release:prepare would have left.
     - name: Release
       env:
         DRY_RUN: ${{ inputs.dry-run }}
+        TAG: ${{ inputs.tag }}
         RELEASE_VERSION: ${{ inputs.release-version }}
         DEVELOPMENT_VERSION: ${{ inputs.development-version }}
         MAVEN_ARGS_INPUT: ${{ inputs.maven-args }}
@@ -133,7 +153,16 @@ jobs:
         # maven-args comes from the caller workflow file, not from the dispatch form,
         # and is split into words on purpose.
         read -r -a extra <<< "$MAVEN_ARGS_INPUT"
-        if [[ "$DRY_RUN" == "true" ]]; then
+        if [[ -n "$TAG" ]]; then
+          {
+            echo "scm.url=scm:git:https://github.com/${GITHUB_REPOSITORY}.git"
+            echo "scm.tag=${TAG}"
+          } > release.properties
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(-DdryRun=true)
+          fi
+          mvn "${args[@]}" release:perform "${extra[@]}"
+        elif [[ "$DRY_RUN" == "true" ]]; then
           mvn "${args[@]}" -DdryRun=true release:prepare "${extra[@]}"
         else
           mvn "${args[@]}" release:prepare release:perform "${extra[@]}"
@@ -141,8 +170,10 @@ jobs:
 
     - name: Summary
       if: success() && !inputs.dry-run
+      env:
+        TAG: ${{ inputs.tag }}
       run: |
-        tag=$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || true)
+        tag=${TAG:-$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || true)}
         {
           echo "### Released ${tag:-the project}"
           echo
