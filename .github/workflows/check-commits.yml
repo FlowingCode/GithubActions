@@ -23,10 +23,23 @@ jobs:
 
     # Reading the version does not depend on the commit check, and the semver
     # alignment must be reported even when the commit check failed.
+    # The version is the project's own (project/version), not the first <version> in the
+    # file, which in a pom with a <parent> block is the parent's. A pom that declares no
+    # version of its own inherits the parent's, so that is the fallback. Python's
+    # ElementTree is used because xmllint is not installed on every runner image. Any
+    # failure (no pom.xml, malformed XML) leaves the version empty, which the report step
+    # below handles.
     - name: Get version
       id: version
       if: always()
-      run: echo "version=$(grep -oPm1 "(?<=<version>)[^<]+" "pom.xml" || true)" >> $GITHUB_OUTPUT
+      run: |
+        version=$(python3 -c '
+        import sys, xml.etree.ElementTree as ET
+        root = ET.parse(sys.argv[1]).getroot()
+        ns = root.tag[:root.tag.find("}") + 1]
+        print((root.findtext(ns + "version") or root.findtext(ns + "parent/" + ns + "version") or "").strip())
+        ' pom.xml || true)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
 
     # The check run that GitHub creates for this job cannot carry a message: its
     # conclusion is derived from the job outcome and its output is empty, so the pull
