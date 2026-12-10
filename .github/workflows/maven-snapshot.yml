@@ -59,9 +59,15 @@ jobs:
         server-username-env-var: GITHUB_ACTOR
         server-password-env-var: GITHUB_TOKEN
 
+    # With -q, Maven writes its errors to stdout, which $(...) captures; print them
+    # on failure instead of letting `bash -e` exit without a word.
     - name: Check that the version is a SNAPSHOT
       run: |
-        version=$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)
+        if ! version=$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout); then
+          echo "$version"
+          echo "::error::Maven could not read the project version (output above)."
+          exit 1
+        fi
         echo "Project version: $version"
         if [[ "$version" != *-SNAPSHOT ]]; then
           echo "::error::Version $version is not a SNAPSHOT; refusing to deploy it as a snapshot."
