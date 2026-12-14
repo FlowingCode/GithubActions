@@ -105,11 +105,20 @@ jobs:
       with:
         java-version: ${{ inputs.java-version }}
         distribution: temurin
-        cache: maven
         # Credentials for the `central` server used by central-publishing-maven-plugin.
         server-id: central
         server-username-env-var: CENTRAL_USERNAME
         server-password-env-var: CENTRAL_TOKEN
+
+    # Restore the Maven repository with a prefix fallback: setup-java's own
+    # cache is keyed on the pom hash only, so the snapshot build after a
+    # release (new version in the pom) started empty and downloaded every
+    # dependency from Maven Central, which can answer 429 Too Many Requests.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+        restore-keys: maven-${{ runner.os }}-
 
     # The poms declare the SCM with ssh:// or git:// URLs. release:prepare pushes to
     # the developerConnection and release:perform clones from it, so every GitHub URL
