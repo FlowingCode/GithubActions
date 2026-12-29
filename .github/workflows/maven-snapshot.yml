@@ -6,6 +6,10 @@
 #it targets.
 #
 #Artifacts are published to https://maven.pkg.github.com/<owner>/<repo>.
+#
+#Nothing is deployed, and the run succeeds with a notice, when the version is not a
+#SNAPSHOT. That is the case of the release commit when release:prepare runs outside
+#GitHub Actions, since its pushes trigger the caller workflow.
 
 name: Maven Snapshot
 
@@ -70,7 +74,8 @@ jobs:
 
     # With -q, Maven writes its errors to stdout, which $(...) captures; print them
     # on failure instead of letting `bash -e` exit without a word.
-    - name: Check that the version is a SNAPSHOT
+    - name: Check whether the version is a SNAPSHOT
+      id: version
       run: |
         if ! version=$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout); then
           echo "$version"
@@ -78,13 +83,16 @@ jobs:
           exit 1
         fi
         echo "Project version: $version"
-        if [[ "$version" != *-SNAPSHOT ]]; then
-          echo "::error::Version $version is not a SNAPSHOT; refusing to deploy it as a snapshot."
-          exit 1
+        if [[ "$version" == *-SNAPSHOT ]]; then
+          echo "snapshot=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "snapshot=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::Version $version is not a SNAPSHOT; nothing to deploy."
         fi
 
     # The `id::layout::url` form is understood by maven-deploy-plugin 2.x and 3.x.
     - name: Deploy snapshot
+      if: steps.version.outputs.snapshot == 'true'
       run: >-
         mvn -B clean deploy ${{ inputs.maven-args }}
         -DaltSnapshotDeploymentRepository=github::default::https://maven.pkg.github.com/${{ github.repository }}
