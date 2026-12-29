@@ -10,6 +10,12 @@
 #pushed. Use it when the upload to the Central Portal failed after the tag was
 #created. Nothing is pushed in that mode.
 #
+#With `directory-only`, nothing is uploaded to the Central Portal. The tag is built
+#with `maven-args`, and the zip bundle for the Vaadin Directory is attached to a
+#draft GitHub release, to be reviewed and published by hand. It is for add-ons that
+#are not released to Maven Central, whose build creates one zip in `target`. A dry
+#run also builds the zip, but creates no release.
+#
 #The commits are pushed with GITHUB_TOKEN, which does not trigger other workflows.
 #To deploy the snapshot of the next development version, the caller adds a job that
 #`needs` this one and calls maven-snapshot.yml with `ref: ${{ github.ref }}`.
@@ -18,7 +24,7 @@
 #environment with required reviewers (a team of organization members) so that only
 #organization members can let a release run.
 #
-#Required secrets (organization or repository):
+#Required secrets (organization or repository), not used with `directory-only`:
 #  CENTRAL_USERNAME, CENTRAL_TOKEN   Central Portal user token
 #  MAVEN_GPG_KEY                     ASCII-armored secret key used to sign
 #  MAVEN_GPG_PASSPHRASE              Passphrase of MAVEN_GPG_KEY
@@ -57,6 +63,13 @@ on:
         required: false
         type: string
         default: -Pdirectory
+      directory-only:
+        description: >-
+          Attach the Vaadin Directory zip to a draft GitHub release instead of
+          uploading to the Central Portal
+        required: false
+        type: boolean
+        default: false
     secrets:
       CENTRAL_USERNAME:
         required: true
@@ -141,6 +154,7 @@ jobs:
     # maven-release-plugin 3.0.1 has no tag parameter for release:perform, so the
     # `tag` mode writes the release.properties that release:prepare would have left.
     - name: Release
+      if: ${{ !inputs.directory-only }}
       env:
         DRY_RUN: ${{ inputs.dry-run }}
         TAG: ${{ inputs.tag }}
@@ -177,8 +191,77 @@ jobs:
           mvn "${args[@]}" release:prepare release:perform "${extra[@]}"
         fi
 
+    # The signing and Central Portal secrets are not set here: MAVEN_GPG_PASSPHRASE
+    # would activate the `gpg` profile. release:perform is not used because the pom may
+    # activate central-publishing-maven-plugin through its releaseProfiles.
+    - name: Release for the Vaadin Directory
+      id: directory
+      if: inputs.directory-only
+      env:
+        DRY_RUN: ${{ inputs.dry-run }}
+        TAG: ${{ inputs.tag }}
+        RELEASE_VERSION: ${{ inputs.release-version }}
+        DEVELOPMENT_VERSION: ${{ inputs.development-version }}
+        MAVEN_ARGS_INPUT: ${{ inputs.maven-args }}
+      run: |
+        read -r -a extra <<< "$MAVEN_ARGS_INPUT"
+        tag="$TAG"
+        if [[ -z "$tag" ]]; then
+          args=(-B -Dresume=false)
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            args+=("-DreleaseVersion=$RELEASE_VERSION")
+          fi
+          if [[ -n "$DEVELOPMENT_VERSION" ]]; then
+            args+=("-DdevelopmentVersion=$DEVELOPMENT_VERSION")
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(-DdryRun=true)
+          fi
+          mvn "${args[@]}" release:prepare "${extra[@]}"
+          tag=$(sed -n 's/^scm\.tag=//p' release.properties)
+        fi
+
+        # A dry run without `tag` creates no tag, so the current sources are built.
+        build_dir="$PWD"
+        if [[ -n "$TAG" || "$DRY_RUN" != "true" ]]; then
+          build_dir="$RUNNER_TEMP/directory-release"
+          git worktree add --detach "$build_dir" "refs/tags/$tag"
+        fi
+        (cd "$build_dir" && mvn -B clean install -Dmaven.install.skip=true "${extra[@]}")
+
+        shopt -s nullglob
+        zips=("$build_dir"/target/*.zip)
+        if [[ ${#zips[@]} -ne 1 ]]; then
+          echo "::error::Expected one zip in target, found ${#zips[@]}."
+          exit 1
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "zip=${zips[0]}" >> "$GITHUB_OUTPUT"
+
+    # When the release already exists (a second run with `tag`), only the zip is replaced.
+    - name: Attach the zip to a draft GitHub release
+      if: inputs.directory-only && !inputs.dry-run
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ steps.directory.outputs.tag }}
+        ZIP: ${{ steps.directory.outputs.zip }}
+      run: |
+        if gh release view "$TAG" > /dev/null 2>&1; then
+          gh release upload "$TAG" "$ZIP" --clobber
+        else
+          gh release create "$TAG" "$ZIP" --draft --verify-tag --title "${TAG##*-}" --generate-notes
+        fi
+        url=$(gh release view "$TAG" --json url --jq .url)
+        {
+          echo "### Released $TAG"
+          echo
+          echo "The zip for the Vaadin Directory is attached to the GitHub release. If it is"
+          echo "a draft, review the notes and publish it, so that the zip can be downloaded:"
+          echo "$url"
+        } >> "$GITHUB_STEP_SUMMARY"
+
     - name: Summary
-      if: success() && !inputs.dry-run
+      if: success() && !inputs.dry-run && !inputs.directory-only
       env:
         TAG: ${{ inputs.tag }}
       run: |
